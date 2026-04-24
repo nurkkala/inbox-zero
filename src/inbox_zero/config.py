@@ -10,10 +10,12 @@ CONFIG_FILE = Path("inbox_zero_config.json")
 
 
 class Config(BaseModel):
-    input_file: Path = Path("inbox_messages.json")
-    classified_file: Path = Path("inbox_classified.json")
-    recommendations_file: Path = Path("inbox_recommendations.json")
+    input_file: Path = Path("data/inbox_messages.json")
+    classified_file: Path = Path("data/inbox_classified.json")
+    recommendations_file: Path = Path("data/inbox_recommendations.json")
+    unsubscribe_log_file: Path = Path("data/unsubscribe_log.json")
     logs_dir: Path = Path("logs")
+    undo_dir: Path = Path("logs/undo")
     stats_file: Path = Path("logs/stats.jsonl")
     state_file: Path = Path("logs/state.json")
 

@@ -125,3 +125,26 @@ class State(BaseModel):
     """Persistent pipeline state — logs/state.json."""
 
     last_fetch_at: datetime | None = None
+
+
+class UnsubscribeMethod(str, Enum):
+    http = "http"
+    mailto = "mailto"
+    none = "none"
+
+
+class UnsubscribeStatus(str, Enum):
+    success = "success"
+    failed = "failed"
+    no_header = "no_header"
+
+
+class UnsubscribeAttempt(BaseModel):
+    """Record of one unsubscribe attempt — data/unsubscribe_log.json."""
+
+    sender: str
+    attempted_at: datetime
+    method: UnsubscribeMethod
+    url: str = ""
+    status: UnsubscribeStatus
+    detail: str = ""  # error message or response info

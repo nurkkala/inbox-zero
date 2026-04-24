@@ -12,5 +12,10 @@ wheels/
 # Secrets
 .env
 
-# Data files (may contain personal email content)
-*.json
+# Data files and logs (contain personal email content)
+data/
+logs/
+
+# Diagram generated outputs
+diagrams/*.svg
+diagrams/*.pdf

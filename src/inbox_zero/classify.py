@@ -1,33 +1,29 @@
-"""Classify inbox messages: rule-based pass followed by Haiku LLM pass for low-confidence results."""
+"""Classify inbox messages: rule-based pass then Haiku LLM for low-confidence results."""
+
+from __future__ import annotations
 
 import json
-import anthropic
 from collections import Counter
 from pathlib import Path
 
+import anthropic
 import typer
+from rich.progress import Progress, BarColumn, TextColumn, TimeElapsedColumn, SpinnerColumn
+
+from inbox_zero.config import load_config
+from inbox_zero.logging_config import get_logger, set_verbose, setup_logging
+from inbox_zero.models import Category, Confidence, ClassifiedMessage, Message
 
 app = typer.Typer()
-
-INPUT_FILE = "inbox_messages.json"
-OUTPUT_FILE = "inbox_classified.json"
-MODEL = "claude-haiku-4-5"
-BATCH_SIZE = 20
+log = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
-# Shared categories
+# Categories & rules
 # ---------------------------------------------------------------------------
 
-CATEGORIES = [
-    "newsletter", "promotional", "transactional", "notification",
-    "financial", "personal", "social", "news", "other",
-]
+CATEGORIES = [c.value for c in Category]
 
-# ---------------------------------------------------------------------------
-# Rule-based pass
-# ---------------------------------------------------------------------------
-
-SENDER_RULES = {
+SENDER_RULES: dict[str, list[str]] = {
     "newsletter": [
         "substack", "mailchimp", "beehiiv", "convertkit", "buttondown",
         "medium", "letters from", "word from", "dispatch", "holypost",
@@ -52,9 +48,14 @@ SENDER_RULES = {
     "notification": [
         "github",
     ],
+    "charitable_giving": [
+        "intervarsity", "love justice", "global training network",
+        "biblica", "samaritan", "world vision", "compassion international",
+        "prison fellowship", "navigators", "wycliffe",
+    ],
 }
 
-SUBJECT_RULES = {
+SUBJECT_RULES: dict[str, list[str]] = {
     "transactional": [
         "receipt", "invoice", "your order", "order confirmation",
         "shipped", "delivery", "tracking number", "statement",
@@ -80,49 +81,25 @@ SUBJECT_RULES = {
         "confirm your email", "sign-in attempt", "login attempt",
         "approved", "access denied",
     ],
+    "charitable_giving": [
+        "tax-deductible receipt", "gift receipt", "donation receipt",
+    ],
 }
 
+# Subject keywords that signal action_required for financial/transactional/notification
+ACTION_SIGNALS = [
+    "past due", "action required", "payment failed", "account suspended",
+    "account blocked", "declined", "shipment exception", "delivery failed",
+    "delivery problem", "please respond", "final notice", "overdue",
+]
 
-def classify_by_rules(msg: dict) -> tuple[str, str]:
-    labels = set(msg.get("labels", []))
-    from_raw = msg.get("from_email", "").lower()
-    sender = msg.get("from", "").lower()
-    sender_combined = f"{sender} {from_raw}"
-    subject = msg.get("subject", "").lower()
-
-    if "CATEGORY_PERSONAL" in labels:
-        return "personal", "high"
-    if "CATEGORY_SOCIAL" in labels:
-        return "social", "high"
-    if "CATEGORY_FORUMS" in labels:
-        return "social", "high"
-    if "CATEGORY_PROMOTIONS" in labels:
-        for kw in SUBJECT_RULES["transactional"]:
-            if kw in subject:
-                return "transactional", "high"
-        return "promotional", "high"
-
-    for category, keywords in SENDER_RULES.items():
-        for kw in keywords:
-            if kw in sender_combined:
-                return category, "medium"
-
-    for category, keywords in SUBJECT_RULES.items():
-        for kw in keywords:
-            if kw in subject:
-                return category, "low"
-
-    if "CATEGORY_UPDATES" in labels:
-        return "notification", "low"
-
-    return "other", "low"
-
+ACTION_REQUIRED_CATEGORIES = {Category.financial, Category.transactional, Category.notification}
 
 # ---------------------------------------------------------------------------
-# Haiku LLM pass
+# LLM
 # ---------------------------------------------------------------------------
 
-SYSTEM_PROMPT = """Classify emails into exactly one category.
+SYSTEM_PROMPT = """Classify emails into exactly one category, and determine two boolean flags.
 
 Categories:
 - newsletter: opt-in newsletters, digests, editorial content
@@ -133,9 +110,18 @@ Categories:
 - personal: real person writing directly (friend, colleague, family)
 - social: social media, forums, community groups
 - news: news media, current events
+- charitable_giving: donations, tax receipts, ministry/nonprofit communications, fundraising appeals
 - other: doesn't fit above
 
-Return a JSON array. Each element: {"id": "<message id>", "category": "<category>"}
+Flags:
+- action_required: true ONLY for financial/transactional/notification where direct action is needed \
+(past due payment, shipment problem, account suspended, security action needed, colleague request). \
+Routine statements, confirmations, digests, alerts → false.
+- direct_message: true ONLY for social messages that are a direct personal communication \
+(DM, tag, direct reply to you). Generic content (article, digest, suggested connection) → false.
+
+Return a JSON array. Each element: \
+{"id": "<id>", "category": "<category>", "action_required": <bool>, "direct_message": <bool>}
 Return only valid JSON, no explanation."""
 
 OUTPUT_SCHEMA = {
@@ -145,41 +131,99 @@ OUTPUT_SCHEMA = {
         "properties": {
             "id": {"type": "string"},
             "category": {"type": "string", "enum": CATEGORIES},
+            "action_required": {"type": "boolean"},
+            "direct_message": {"type": "boolean"},
         },
-        "required": ["id", "category"],
+        "required": ["id", "category", "action_required", "direct_message"],
         "additionalProperties": False,
     },
 }
 
+# ---------------------------------------------------------------------------
+# Rules pass
+# ---------------------------------------------------------------------------
 
-def format_batch(msgs: list[dict]) -> str:
+def classify_by_rules(msg: Message) -> tuple[Category, Confidence]:
+    labels = set(msg.labels)
+    sender = msg.from_.lower()
+    from_email = msg.from_email.lower()
+    sender_combined = f"{sender} {from_email}"
+    subject = msg.subject.lower()
+
+    if "CATEGORY_PERSONAL" in labels:
+        return Category.personal, Confidence.high
+    if "CATEGORY_SOCIAL" in labels:
+        return Category.social, Confidence.high
+    if "CATEGORY_FORUMS" in labels:
+        return Category.social, Confidence.high
+    if "CATEGORY_PROMOTIONS" in labels:
+        for kw in SUBJECT_RULES["transactional"]:
+            if kw in subject:
+                return Category.transactional, Confidence.high
+        return Category.promotional, Confidence.high
+
+    for category, keywords in SENDER_RULES.items():
+        for kw in keywords:
+            if kw in sender_combined:
+                return Category(category), Confidence.medium
+
+    for category, keywords in SUBJECT_RULES.items():
+        for kw in keywords:
+            if kw in subject:
+                return Category(category), Confidence.low
+
+    if "CATEGORY_UPDATES" in labels:
+        return Category.notification, Confidence.low
+
+    return Category.other, Confidence.low
+
+
+def detect_action_required_by_rules(msg: ClassifiedMessage) -> bool:
+    if msg.category not in ACTION_REQUIRED_CATEGORIES:
+        return False
+    subject = msg.subject.lower()
+    return any(signal in subject for signal in ACTION_SIGNALS)
+
+# ---------------------------------------------------------------------------
+# LLM pass
+# ---------------------------------------------------------------------------
+
+def format_batch(msgs: list[ClassifiedMessage]) -> str:
     parts = []
     for msg in msgs:
         parts.append(
-            f"ID: {msg['id']}\n"
-            f"From: {msg['from']}\n"
-            f"Subject: {msg['subject']}\n"
-            f"Snippet: {msg['snippet'][:200]}"
+            f"ID: {msg.id}\n"
+            f"From: {msg.from_}\n"
+            f"Subject: {msg.subject}\n"
+            f"Snippet: {msg.snippet[:200]}"
         )
     return "\n\n---\n\n".join(parts)
 
 
-def classify_batch_llm(client: anthropic.Anthropic, msgs: list[dict]) -> dict[str, str]:
+def classify_batch_llm(
+    client: anthropic.Anthropic, msgs: list[ClassifiedMessage], model: str
+) -> dict[str, dict]:
     response = client.messages.create(
-        model=MODEL,
+        model=model,
         max_tokens=1024,
         system=[{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
         output_config={"format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
         messages=[{"role": "user", "content": format_batch(msgs)}],
     )
     text = next(b.text for b in response.content if b.type == "text")
-    return {r["id"]: r["category"] for r in json.loads(text)}
+    return {
+        r["id"]: {
+            "category": r["category"],
+            "action_required": r.get("action_required", False),
+            "direct_message": r.get("direct_message", False),
+        }
+        for r in json.loads(text)
+    }
 
 
 def chunk(lst, size):
     for i in range(0, len(lst), size):
         yield lst[i : i + size]
-
 
 # ---------------------------------------------------------------------------
 # Main
@@ -187,53 +231,130 @@ def chunk(lst, size):
 
 @app.command()
 def main(
-    input: Path = typer.Option(INPUT_FILE, help="Input JSON file from fetch-inbox"),
-    output: Path = typer.Option(OUTPUT_FILE, help="Output JSON file"),
+    input: Path = typer.Option(None, help="Input JSON file from fetch-inbox"),
+    output: Path = typer.Option(None, help="Output classified JSON file"),
+    force: bool = typer.Option(False, "--force", help="Re-classify all messages (ignore existing)"),
+    verbose: bool = typer.Option(False, "--verbose"),
 ):
-    with open(input) as f:
-        messages = json.load(f)
+    setup_logging("classify")
+    set_verbose(verbose)
+    config = load_config()
+    if input is None:
+        input = config.input_file
+    if output is None:
+        output = config.classified_file
 
-    print(f"Loaded {len(messages)} messages from {INPUT_FILE}")
+    raw_messages = json.loads(input.read_text())
+    messages = [Message.model_validate(m) for m in raw_messages]
+    log.info("Loaded %d messages from %s", len(messages), input)
+
+    # Load existing classified messages for incremental support
+    existing: dict[str, ClassifiedMessage] = {}
+    if output.exists() and not force:
+        existing_raw = json.loads(output.read_text())
+        existing = {m["id"]: ClassifiedMessage.model_validate(m) for m in existing_raw}
+        log.info("Loaded %d existing classified messages", len(existing))
+
+    # Determine which messages need classification
+    to_classify = [m for m in messages if m.id not in existing]
+    if not to_classify:
+        typer.echo("All messages already classified. Use --force to re-classify.")
+        return
+
+    typer.echo(f"Classifying {len(to_classify)} new messages ({len(existing)} already classified)")
 
     # Pass 1: rules
-    for msg in messages:
-        msg["category"], msg["confidence"] = classify_by_rules(msg)
-        msg.pop("llm_reclassified", None)
+    classified: list[ClassifiedMessage] = []
+    conf_counts: Counter = Counter()
 
-    counts = Counter(m["confidence"] for m in messages)
-    print(f"Rules pass: high={counts['high']} medium={counts['medium']} low={counts['low']}")
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        TimeElapsedColumn(),
+    ) as progress:
+        task = progress.add_task("Rules pass...", total=len(to_classify))
+        for msg in to_classify:
+            category, confidence = classify_by_rules(msg)
+            cm = ClassifiedMessage.model_validate({
+                **msg.model_dump(by_alias=True),
+                "category": category,
+                "confidence": confidence,
+                "action_required": False,
+                "direct_message": False,
+                "llm_reclassified": False,
+            })
+            # Seed action_required from subject keywords for high/medium confidence
+            if confidence in (Confidence.high, Confidence.medium):
+                cm.action_required = detect_action_required_by_rules(cm)
+            classified.append(cm)
+            conf_counts[confidence] += 1
+            progress.advance(task)
 
-    # Pass 2: Haiku on low-confidence
-    low = [m for m in messages if m["confidence"] == "low"]
-    print(f"Haiku pass: reclassifying {len(low)} low-confidence messages...")
+    log.info(
+        "Rules pass: high=%d medium=%d low=%d",
+        conf_counts[Confidence.high], conf_counts[Confidence.medium], conf_counts[Confidence.low]
+    )
+    typer.echo(
+        f"Rules pass: high={conf_counts[Confidence.high]} "
+        f"medium={conf_counts[Confidence.medium]} "
+        f"low={conf_counts[Confidence.low]}"
+    )
+
+    # Pass 2: LLM on low-confidence
+    low = [m for m in classified if m.confidence == Confidence.low]
+    typer.echo(f"Haiku pass: reclassifying {len(low)} low-confidence messages...")
+    log.info("Starting LLM pass on %d messages", len(low))
 
     client = anthropic.Anthropic()
-    msg_by_id = {m["id"]: m for m in messages}
-    batches = list(chunk(low, BATCH_SIZE))
+    msg_by_id = {m.id: m for m in classified}
+    batches = list(chunk(low, config.llm_batch_size))
     total_changed = 0
 
-    for i, batch in enumerate(batches):
-        classifications = classify_batch_llm(client, batch)
-        for mid, new_cat in classifications.items():
-            msg = msg_by_id[mid]
-            if new_cat != msg["category"]:
-                total_changed += 1
-            msg["category"] = new_cat
-            msg["llm_reclassified"] = True
-        print(f"\r  [{i+1}/{len(batches)} batches, {min((i+1)*BATCH_SIZE, len(low))}/{len(low)} messages]", end="", flush=True)
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total} batches"),
+        TimeElapsedColumn(),
+    ) as progress:
+        task = progress.add_task("LLM pass...", total=len(batches))
+        for i, batch in enumerate(batches):
+            results = classify_batch_llm(client, batch, config.llm_model)
+            for mid, result in results.items():
+                msg = msg_by_id.get(mid)
+                if msg is None:
+                    log.warning("LLM returned unknown message ID: %s — skipping", mid)
+                    continue
+                new_cat = Category(result["category"])
+                if new_cat != msg.category:
+                    total_changed += 1
+                msg.category = new_cat
+                msg.action_required = result["action_required"]
+                msg.direct_message = result["direct_message"]
+                msg.llm_reclassified = True
+            progress.advance(task)
+            log.debug("LLM batch %d/%d done", i + 1, len(batches))
 
-    print(f"\n{total_changed} categories updated by Haiku\n")
+    log.info("LLM pass complete: %d categories changed", total_changed)
+    typer.echo(f"{total_changed} categories updated by Haiku")
 
-    with open(output, "w") as f:
-        json.dump(messages, f, indent=2)
+    # Merge with existing
+    all_classified = {**existing, **{m.id: m for m in classified}}
+    all_messages = list(all_classified.values())
 
-    final = Counter(m["category"] for m in messages)
-    print(f"{'Category':<16}  {'Count':>6}  {'%':>5}")
-    print("-" * 32)
+    # Serialise using by_alias so 'from' key is correct
+    output.write_text(
+        json.dumps([m.model_dump(by_alias=True) for m in all_messages], indent=2)
+    )
+
+    final = Counter(m.category for m in all_messages)
+    typer.echo(f"\n{'Category':<20}  {'Count':>6}  {'%':>5}")
+    typer.echo("-" * 36)
     for cat, n in final.most_common():
-        print(f"{cat:<16}  {n:>6}  {100*n/len(messages):>4.1f}%")
+        typer.echo(f"{cat:<20}  {n:>6}  {100*n/len(all_messages):>4.1f}%")
 
-    print(f"\nSaved to {output}")
+    typer.echo(f"\nSaved {len(all_messages)} messages to {output}")
+    log.info("Saved %d classified messages to %s", len(all_messages), output)
 
 
 if __name__ == "__main__":

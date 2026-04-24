@@ -11,13 +11,19 @@ dependencies = [
     "anthropic>=0.97.0",
     "google-api-python-client>=2.194.0",
     "google-auth>=2.49.2",
+    "python-dotenv>=1.2.2",
     "typer>=0.24.2",
 ]
 
 [project.scripts]
 fetch-inbox = "inbox_zero.fetch_inbox:app"
 classify = "inbox_zero.classify:app"
+recommend = "inbox_zero.recommend:app"
+execute = "inbox_zero.execute:app"
+undo = "inbox_zero.undo:app"
+stats = "inbox_zero.stats:app"
 top-senders = "inbox_zero.top_senders:app"
+trace = "inbox_zero.trace:app"
 list-categories = "inbox_zero.summarize:app"
 
 [build-system]

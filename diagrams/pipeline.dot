@@ -1,0 +1,74 @@
+digraph inbox_zero {
+    graph [
+        label = "Inbox Zero Pipeline"
+        labelloc = t
+        fontname = "Helvetica"
+        fontsize = 16
+        rankdir = LR
+        splines = polyline
+        pad = 0.5
+        nodesep = 0.7
+        ranksep = 1.4
+        bgcolor = "#fafafa"
+    ]
+    node [fontname = "Helvetica" fontsize = 11 margin = "0.2,0.12"]
+    edge [fontname = "Helvetica" fontsize = 9 color = "#555555"]
+
+    // ── External ───────────────────────────────────────────────────
+    gmail_in [
+        label = "Gmail\n(inbox)"
+        shape = cylinder style = filled
+        fillcolor = "#dae8fc" color = "#6c8ebf"
+    ]
+    gmail_out [
+        label = "Gmail\n(modified)"
+        shape = cylinder style = filled
+        fillcolor = "#dae8fc" color = "#6c8ebf"
+    ]
+    haiku [
+        label = "Claude\nHaiku"
+        shape = cylinder style = filled
+        fillcolor = "#dae8fc" color = "#6c8ebf"
+    ]
+
+    // ── Main pipeline ──────────────────────────────────────────────
+    node [shape = box style = "rounded,filled" fillcolor = "#d5e8d4" color = "#82b366"]
+    fetch    [label = "fetch-inbox"]
+    classify [label = "classify"]
+    recommend [label = "recommend"]
+    execute  [label = "execute" fillcolor = "#ffe6cc" color = "#d6b656"]
+    undo     [label = "undo" fillcolor = "#f8cecc" color = "#b85450"]
+
+    // ── Report commands ────────────────────────────────────────────
+    node [shape = box style = "rounded,filled" fillcolor = "#e1d5e7" color = "#9673a6"]
+    top   [label = "top-senders"]
+    list  [label = "list-categories"]
+    stats [label = "stats"]
+
+    // ── Main pipeline edges ────────────────────────────────────────
+    gmail_in  -> fetch     [label = "messages"]
+    fetch     -> classify  [label = "inbox_messages.json"]
+    classify  -> recommend [label = "inbox_classified.json"]
+    recommend -> execute   [label = "inbox_recommendations.json"]
+    execute   -> gmail_out [label = "archive / flag /\nunsubscribe"]
+
+    // ── Haiku ──────────────────────────────────────────────────────
+    haiku -> classify [label = "low-confidence\nreclassification" style = dashed color = "#6c8ebf"]
+
+    // ── Undo ───────────────────────────────────────────────────────
+    execute -> undo     [label = "undo_*.json" style = dashed color = "#b85450"]
+    undo    -> gmail_out [label = "restore INBOX" color = "#b85450"]
+
+    // ── Report taps ────────────────────────────────────────────────
+    fetch    -> top   [style = dashed color = "#9673a6"]
+    classify -> list  [style = dashed color = "#9673a6"]
+    recommend -> stats [style = dashed color = "#9673a6" label = "stats.jsonl"]
+
+    // ── Co-locate secondary nodes with their pipeline peer ─────────
+    { rank = same; haiku; classify }
+    { rank = same; top;   fetch    }
+    { rank = same; list;  classify }
+    { rank = same; stats; recommend }
+    { rank = same; undo;  execute  }
+    { rank = same; gmail_out }
+}
